@@ -1,0 +1,224 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper function to check if the current user is an admin
+    function isAdmin() {
+      return request.auth != null && request.auth.uid != null &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Helper function to check if the current user is a facilitator
+    function isFacilitator() {
+      return request.auth != null && request.auth.uid != null &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'facilitator';
+    }
+
+    function isAdminOrFacilitator() {
+      return isAdmin() || isFacilitator();
+    }
+
+    // Rules for the 'users' collection
+    match /users/{userId} {
+      // A user can read their own profile
+      allow read: if request.auth.uid == userId;
+      // A user can update their own profile (e.g., name, contact info)
+      allow update: if request.auth.uid == userId;
+      // A user can create their own profile upon signing up, ensuring the UID matches
+      allow create: if request.auth.uid == userId && !exists(/databases/$(database)/documents/users/$(userId));
+      // Admins and Facilitators can list and get all user profiles (e.g., for management or linking bookings to owners)
+      allow list, get: if isAdmin() || isFacilitator();
+    }
+
+    // Rules for the 'pets' collection
+    match /pets/{petId} {
+      // Allow users to read their own pets and admins/facilitators to read all pets
+      allow read: if request.auth != null && request.auth.uid != null && 
+        (resource.data.userId == request.auth.uid || isAdminOrFacilitator());
+
+      // Allow users to create pets with proper validation
+      allow create: if request.auth != null && request.auth.uid != null && 
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 &&
+        request.resource.data.species is string &&
+        request.resource.data.species.size() > 0 &&
+        request.resource.data.breed is string &&
+        request.resource.data.breed.size() > 0 &&
+        request.resource.data.age is number &&
+        request.resource.data.weight is number &&
+        request.resource.data.adminApproved is bool;
+
+      // Allow users to update their own pets and admins/facilitators to update any pet
+      allow update: if request.auth != null && request.auth.uid != null && 
+        (resource.data.userId == request.auth.uid || isAdminOrFacilitator());
+
+      // Allow users to delete their own pets and admins/facilitators to delete any pet
+      allow delete: if request.auth != null && request.auth.uid != null && 
+        (resource.data.userId == request.auth.uid || isAdminOrFacilitator());
+
+      // Simplified list rules: Allow admins/facilitators to list pets with any filters
+      allow list: if request.auth != null && request.auth.uid != null && isAdminOrFacilitator();
+    }
+
+    // Rules for the 'petsp' collection (assuming 'petsp' is the correct collection name)
+    match /petsp/{petId} {
+      // Allow authenticated users to create a pet profile, ensuring ownerUserId matches their UID
+      allow create: if request.auth != null && request.resource.data.ownerUserId == request.auth.uid;
+
+      // Allow read (get, list) if:
+      // 1. The user is the owner of the pet.
+      // 2. The user is an admin.
+      // 3. The user is a facilitator.
+      allow get, list: if (request.auth.uid != null && resource.data.ownerUserId == request.auth.uid) || isAdmin() || isFacilitator();
+
+      // Allow update if:
+      // 1. The user is the owner of the pet.
+      // 2. The user is an admin.
+      // 3. The user is a facilitator.
+      allow update: if (request.auth.uid != null && resource.data.ownerUserId == request.auth.uid) || isAdmin() || isFacilitator();
+
+      // Allow delete if:
+      // 1. The user is the owner of the pet.
+      // 2. The user is an admin.
+      // 3. The user is a facilitator.
+      allow delete: if (request.auth.uid != null && resource.data.ownerUserId == request.auth.uid) || isAdmin() || isFacilitator();
+    }
+
+    // Rules for the 'bookings' collection
+    match /bookings/{bookingId} {
+      // Allow authenticated users to create new bookings, ensuring the userId matches their UID
+      allow create: if request.auth.uid != null && request.resource.data.userId == request.auth.uid;
+
+      // Read Rules:
+      // 1. Allow authenticated users to read (get) their OWN booking documents.
+      // 2. Allow authenticated users to *list* all bookings (for capacity checking in booking_form_screen.dart).
+      // 3. Allow Admins to read all booking documents.
+      // 4. Allow Facilitators to read all booking documents.
+      allow read: if request.auth != null || isAdmin() || isFacilitator();
+
+      // ADDED: Explicit 'get' rule for a user to fetch their specific booking by ID.
+      // This makes individual fetches more secure.
+      allow get: if request.auth.uid != null && resource.data.userId == request.auth.uid || isAdmin() || isFacilitator();
+
+      // List Rules:
+      // 1. Allow admins/facilitators to list bookings with status filters for counting
+      allow list: if isAdmin() || 
+                     (isFacilitator() && 
+                       request.query.exists('status') && 
+                       request.query.get('status') is string && 
+                       (request.query.get('status') == 'Approved' || request.query.get('status') == 'Accepted')
+                     );
+
+      // ADDED: Allow authenticated users to list their own bookings.
+      // This specifically covers queries like `.where('userId', '==', currentUser.uid)`.
+      allow list: if request.auth.uid != null && request.query.exists('userId') && request.query.get('userId') == request.auth.uid;
+
+      // ADDED: Allow public read access to approved bookings for website display
+      // This allows the website to fetch and display approved bookings without authentication
+      allow list: if request.query.exists('status') && 
+                        request.query.get('status') == 'Approved' &&
+                        request.query.limit <= 50; // Limit to prevent abuse
+
+      // Update Rules:
+      // 1. Allow a booking's owner to update their own booking if they are not changing the 'status' field,
+      //    or if they are changing the status to 'Cancelled', but only if the booking's current status
+      //    is not already 'Approved', 'Rejected', 'Completed', or 'Checked-Out'.
+      allow update: if request.auth.uid != null &&
+                      resource.data.userId == request.auth.uid &&
+                      (
+                        // Allow update if 'status' field is not being changed OR its value remains the same
+                        (!('status' in request.resource.data) || request.resource.data.status == resource.data.status)
+                        ||
+                        // OR Allow changing status to 'Cancelled' only from allowed prior states
+                        (request.resource.data.status == 'Cancelled' &&
+                         resource.data.status != 'Approved' &&
+                         resource.data.status != 'Rejected' &&
+                         resource.data.status != 'Completed' &&
+                         resource.data.status != 'Checked-Out')
+                      ) || isAdmin() || isFacilitator();
+
+      // Delete Rules:
+      // 1. Allow a booking's owner to delete their own booking.
+      allow delete: if request.auth.uid != null && resource.data.userId == request.auth.uid;
+
+      // 2. Allow Admins to delete any booking document.
+      allow delete: if isAdmin();
+    }
+
+    // Rules for the 'facilitators' collection
+    match /facilitators/{facilitatorId} {
+      // Allow authenticated users (admins or the facilitator themselves) to read facilitator profiles
+      allow read: if request.auth != null && request.auth.uid != null && (request.auth.uid == facilitatorId || isAdmin());
+      allow list: if request.auth != null && request.auth.uid != null;
+      // Allow creation if the authenticated user is creating their own facilitator profile
+      allow create: if request.auth != null && request.auth.uid != null && request.auth.uid == facilitatorId;
+      // Allow admins to update facilitator profiles, or facilitators to update their own
+      allow update: if request.auth != null && request.auth.uid != null && (request.auth.uid == facilitatorId || isAdmin());
+    }
+
+    // Feeding schedules collection for facilitator app
+    match /feeding_schedules/{scheduleId} {
+      allow create: if request.auth != null && request.auth.uid != null && isFacilitator();
+      allow read, list: if request.auth != null && request.auth.uid != null && isAdminOrFacilitator();
+      allow update, delete: if request.auth != null && request.auth.uid != null && isAdminOrFacilitator();
+    }
+
+    // Feeding history collection for facilitator app
+    match /feeding_history/{historyId} {
+      allow create: if request.auth != null && request.auth.uid != null && isFacilitator();
+      // ADDED: Allow users to read/list their own feeding history
+      allow read, list: if (request.auth != null && request.auth.uid != null && resource.data.userId == request.auth.uid) || isAdminOrFacilitator();
+      allow update, delete: if request.auth != null && request.auth.uid != null && isAdminOrFacilitator();
+    }
+
+    // Pet information collection for facilitator app
+    match /pet_info/{petInfoId} {
+      allow create: if request.auth != null && request.auth.uid != null && isFacilitator();
+      allow read, list: if request.auth != null && request.auth.uid != null && isAdminOrFacilitator();
+      allow update, delete: if request.auth != null && request.auth.uid != null && isAdminOrFacilitator();
+    }
+
+    // FeedingHistory collection (alternative naming)
+    match /feedingHistory/{document=**} {
+      // ADDED: Allow users to read/list their own feeding history
+      allow read, create, update: if (request.auth != null && request.auth.uid != null && resource.data.userId == request.auth.uid) || (isFacilitator() || isAdmin());
+    }
+
+    // Fallback rule: Deny access to any other collections or documents not explicitly matched above.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Allow read access for everyone to all files in storage.
+    allow read: if true;
+
+    // Allow authenticated users to write vaccination records, with size and type constraints.
+    // FIX: Changed path from 'vaccination_records' to 'pet_vaccination_records' to match code
+    match /pet_vaccination_records/{fileName} {
+      allow write: if request.auth != null && request.auth.uid != null && request.resource.size < 5 * 1024 * 1024
+                       && request.resource.contentType.matches('image/.*');
+    }
+
+    // Allow authenticated users to write pet profile pictures, with size and type constraints.
+    match /pet_profile_pictures/{fileName} {
+      allow write: if request.auth != null && request.auth.uid != null && request.resource.size < 5 * 1024 * 1024
+                       && request.resource.contentType.matches('image/.*');
+    }
+
+    // Allow authenticated users to write payment receipts, with size and type constraints.
+    match /payment_receipts/{fileName} {
+      allow write: if request.auth != null && request.auth.uid != null && request.resource.size < 5 * 1024 * 1024
+                       && request.resource.contentType.matches('image/.*');
+    }
+
+    // Deny all other read/write access by default for paths not explicitly allowed above.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+} 
